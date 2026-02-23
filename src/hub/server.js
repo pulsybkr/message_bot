@@ -18,20 +18,25 @@ class HubServer {
         this.port = port;
         this.secret = secret;
         this.retentionDays = retentionDays;
+        this.dbPath = dbPath;
 
         // Connected bots registry: Map<botId, { ws, botName, connectedAt }>
         this.bots = new Map();
 
-        // Message store
-        this.store = new MessageStore(dbPath);
+        // Message store (initialized in start())
+        this.store = null;
+    }
+
+    async start() {
+        // Initialize message store (async for sql.js)
+        this.store = new MessageStore(this.dbPath);
+        await this.store.init();
 
         // Cleanup old messages every hour
         this._cleanupInterval = setInterval(() => {
             this.store.cleanup(this.retentionDays);
         }, 60 * 60 * 1000);
-    }
 
-    start() {
         this.wss = new WebSocketServer({ port: this.port });
 
         this.wss.on('listening', () => {

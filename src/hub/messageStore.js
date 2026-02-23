@@ -1,4 +1,4 @@
-const Database = require('better-sqlite3');
+const initSqlJs = require('sql.js');
 const path = require('path');
 const fs = require('fs');
 const { Logger } = require('../utils/logger');
@@ -7,19 +7,41 @@ const log = new Logger('MessageStore');
 
 class MessageStore {
     constructor(dbPath) {
-        const dir = path.dirname(dbPath);
+        this.dbPath = dbPath;
+        this.db = null;
+        this._ready = false;
+    }
+
+    /**
+     * Initialize the database (must be called before any other method)
+     */
+    async init() {
+        const dir = path.dirname(this.dbPath);
         if (!fs.existsSync(dir)) {
             fs.mkdirSync(dir, { recursive: true });
         }
 
-        this.db = new Database(dbPath);
-        this.db.pragma('journal_mode = WAL');
-        this._init();
-        log.info(`Database opened at ${dbPath}`);
+        const SQL = await initSqlJs();
+
+        // Load existing DB if it exists, otherwise create new
+        if (fs.existsSync(this.dbPath)) {
+            const buffer = fs.readFileSync(this.dbPath);
+            this.db = new SQL.Database(buffer);
+            log.info(`Database loaded from ${this.dbPath}`);
+        } else {
+            this.db = new SQL.Database();
+            log.info(`New database created at ${this.dbPath}`);
+        }
+
+        this._createTables();
+        this._ready = true;
+
+        // Auto-save every 30 seconds
+        this._saveInterval = setInterval(() => this._saveToDisk(), 30000);
     }
 
-    _init() {
-        this.db.exec(`
+    _createTables() {
+        this.db.run(`
       CREATE TABLE IF NOT EXISTS messages (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         bot_id TEXT NOT NULL,
@@ -32,60 +54,58 @@ class MessageStore {
         sender_type TEXT DEFAULT 'bot',
         timestamp INTEGER NOT NULL,
         created_at TEXT DEFAULT (datetime('now'))
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages(chat_id);
-      CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
-      CREATE INDEX IF NOT EXISTS idx_messages_bot_id ON messages(bot_id);
+      )
     `);
 
-        // Prepared statements
-        this._insertStmt = this.db.prepare(`
-      INSERT INTO messages (bot_id, bot_name, chat_id, telegram_message_id, content, message_type, reply_to, sender_type, timestamp)
-      VALUES (@botId, @botName, @chatId, @telegramMessageId, @content, @messageType, @replyTo, @senderType, @timestamp)
-    `);
+        // Create indexes
+        this.db.run(`CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages(chat_id)`);
+        this.db.run(`CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp)`);
+        this.db.run(`CREATE INDEX IF NOT EXISTS idx_messages_bot_id ON messages(bot_id)`);
+    }
 
-        this._historyStmt = this.db.prepare(`
-      SELECT * FROM messages WHERE chat_id = @chatId ORDER BY timestamp DESC LIMIT @limit
-    `);
-
-        this._sinceStmt = this.db.prepare(`
-      SELECT * FROM messages WHERE chat_id = @chatId AND timestamp > @since ORDER BY timestamp ASC
-    `);
-
-        this._cleanupStmt = this.db.prepare(`
-      DELETE FROM messages WHERE timestamp < @cutoff
-    `);
-
-        this._countStmt = this.db.prepare(`
-      SELECT COUNT(*) as count FROM messages WHERE chat_id = @chatId
-    `);
+    _saveToDisk() {
+        if (!this.db) return;
+        try {
+            const data = this.db.export();
+            const buffer = Buffer.from(data);
+            fs.writeFileSync(this.dbPath, buffer);
+            log.debug('Database saved to disk');
+        } catch (err) {
+            log.error(`Failed to save database: ${err.message}`);
+        }
     }
 
     /**
      * Save a message to the store
      */
     saveMessage({ botId, botName, chatId, telegramMessageId = null, content, messageType = 'text', replyTo = null, senderType = 'bot', timestamp = Date.now() }) {
-        const result = this._insertStmt.run({
-            botId,
-            botName,
-            chatId: String(chatId),
-            telegramMessageId: telegramMessageId ? String(telegramMessageId) : null,
-            content,
-            messageType,
-            replyTo,
-            senderType,
-            timestamp,
-        });
-        log.debug(`Saved message #${result.lastInsertRowid} from ${botName} in chat ${chatId}`);
-        return result.lastInsertRowid;
+        this.db.run(
+            `INSERT INTO messages (bot_id, bot_name, chat_id, telegram_message_id, content, message_type, reply_to, sender_type, timestamp)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            [botId, botName, String(chatId), telegramMessageId ? String(telegramMessageId) : null, content, messageType, replyTo, senderType, timestamp]
+        );
+
+        // Save to disk after each write
+        this._saveToDisk();
+
+        log.debug(`Saved message from ${botName} in chat ${chatId}`);
     }
 
     /**
      * Get the last N messages from a chat
      */
     getHistory(chatId, limit = 50) {
-        const rows = this._historyStmt.all({ chatId: String(chatId), limit });
+        const stmt = this.db.prepare(
+            `SELECT * FROM messages WHERE chat_id = ? ORDER BY timestamp DESC LIMIT ?`
+        );
+        stmt.bind([String(chatId), limit]);
+
+        const rows = [];
+        while (stmt.step()) {
+            rows.push(this._rowToObject(stmt.getAsObject()));
+        }
+        stmt.free();
+
         return rows.reverse(); // Return in chronological order
     }
 
@@ -93,15 +113,30 @@ class MessageStore {
      * Get messages since a given timestamp
      */
     getMessagesSince(chatId, since) {
-        return this._sinceStmt.all({ chatId: String(chatId), since });
+        const stmt = this.db.prepare(
+            `SELECT * FROM messages WHERE chat_id = ? AND timestamp > ? ORDER BY timestamp ASC`
+        );
+        stmt.bind([String(chatId), since]);
+
+        const rows = [];
+        while (stmt.step()) {
+            rows.push(this._rowToObject(stmt.getAsObject()));
+        }
+        stmt.free();
+
+        return rows;
     }
 
     /**
      * Get message count for a chat
      */
     getMessageCount(chatId) {
-        const row = this._countStmt.get({ chatId: String(chatId) });
-        return row.count;
+        const stmt = this.db.prepare(`SELECT COUNT(*) as count FROM messages WHERE chat_id = ?`);
+        stmt.bind([String(chatId)]);
+        stmt.step();
+        const result = stmt.getAsObject();
+        stmt.free();
+        return result.count;
     }
 
     /**
@@ -109,18 +144,40 @@ class MessageStore {
      */
     cleanup(retentionDays = 30) {
         const cutoff = Date.now() - (retentionDays * 24 * 60 * 60 * 1000);
-        const result = this._cleanupStmt.run({ cutoff });
-        if (result.changes > 0) {
-            log.info(`Cleaned up ${result.changes} old messages`);
+        this.db.run(`DELETE FROM messages WHERE timestamp < ?`, [cutoff]);
+        const changes = this.db.getRowsModified();
+        if (changes > 0) {
+            log.info(`Cleaned up ${changes} old messages`);
+            this._saveToDisk();
         }
-        return result.changes;
+        return changes;
+    }
+
+    _rowToObject(row) {
+        return {
+            id: row.id,
+            bot_id: row.bot_id,
+            bot_name: row.bot_name,
+            chat_id: row.chat_id,
+            telegram_message_id: row.telegram_message_id,
+            content: row.content,
+            message_type: row.message_type,
+            reply_to: row.reply_to,
+            sender_type: row.sender_type,
+            timestamp: row.timestamp,
+            created_at: row.created_at,
+        };
     }
 
     /**
      * Close the database connection
      */
     close() {
-        this.db.close();
+        if (this._saveInterval) clearInterval(this._saveInterval);
+        if (this.db) {
+            this._saveToDisk();
+            this.db.close();
+        }
         log.info('Database closed');
     }
 }

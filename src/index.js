@@ -55,7 +55,7 @@ async function main() {
             retentionDays: config.hub.retentionDays,
         });
 
-        hub.start();
+        await hub.start();
         log.info('Hub server started');
     }
 
